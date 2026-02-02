@@ -1,0 +1,20 @@
+# Backup files with real credentials
+*.backup
+*_export.rsc
+*_report.txt
+*_dhcp.txt
+*_arp.txt
+*_ipscan.txt
+
+# Local configuration with credentials
+config.local.rsc
+
+# OS files
+.DS_Store
+Thumbs.db
+
+# IDE
+.idea/
+.vscode/
+*.swp
+*.swo
