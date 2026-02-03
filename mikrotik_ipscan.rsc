@@ -1,6 +1,6 @@
 # ============================================================================
-# MikroTik IP-Scan Script v1
-# Script separato per IP-Scan schedulabile indipendentemente
+# MikroTik IP-Scan Script v3
+# Con deduplicazione e attesa per risoluzioni DNS/NetBIOS
 # ============================================================================
 
 # IDENTIFICAZIONE CLIENTE
@@ -15,7 +15,7 @@
 :global sftpPath "/path/to/backup/folder"
 
 # OPZIONI IP-SCAN
-:global ipScanDuration "30s"
+:global ipScanDuration 60s
 
 # ============================================================================
 :global deviceName [/system identity get name]
@@ -30,14 +30,11 @@
 :local month 0
 :local day 0
 
-# Rileva formato data (può essere "feb/02/2026" o "2026-02-02")
 :if ([:pick $dateStr 4 5] = "-") do={
-    # Formato ISO: 2026-02-02
     :set year [:tonum [:pick $dateStr 0 4]]
     :set month [:tonum [:pick $dateStr 5 7]]
     :set day [:tonum [:pick $dateStr 8 10]]
 } else={
-    # Formato vecchio: feb/02/2026
     :local monthNames "jan,feb,mar,apr,may,jun,jul,aug,sep,oct,nov,dec"
     :local monthStr [:pick $dateStr 0 3]
     :local idx 0
@@ -49,7 +46,6 @@
     :set year [:tonum [:pick $dateStr 7 11]]
 }
 
-# Algoritmo Zeller per calcolare giorno settimana
 :if ($month < 3) do={
     :set month ($month + 12)
     :set year ($year - 1)
@@ -58,104 +54,153 @@
 :local j ($year / 100)
 :local h (($day + ((13 * ($month + 1)) / 5) + $k + ($k / 4) + ($j / 4) + (5 * $j)) % 7)
 
-# h: 0=sab, 1=dom, 2=lun, 3=mar, 4=mer, 5=gio, 6=ven
 :local giorni [:toarray "sab,dom,lun,mar,mer,gio,ven"]
 :set dayOfWeek [:pick $giorni $h]
 
 :log info "Data: $dateRaw -> $dayOfWeek"
 
-# Nome file: CodCli_NomeCli_DeviceName_GiornoSettimana
 :global baseName ($codCli . "_" . $nomeCli . "_" . $deviceName . "_" . $dayOfWeek)
 :global ipScanFile ($baseName . "_ipscan.txt")
 
-:log info "=== Avvio IP-Scan - $baseName ==="
+:log info "=== Avvio IP-Scan v3 - $baseName ==="
 
 # ============================================================================
-# IP-SCAN
+# IP-SCAN CON DEDUPLICAZIONE
 # ============================================================================
 
-# Raccogli tutte le network dalle interfacce
+:local records "================================================================================\r\nIP-SCAN REPORT\r\n================================================================================\r\nDevice: $deviceName\r\nData: $dateRaw $timeRaw\r\nDurata scan per network: $ipScanDuration\r\n================================================================================\r\n\r\n"
+
+:local hostsFound 0
+
+# Array per deduplicazione globale
+:global seenIPs [:toarray ""]
+
+# Raccogli tutte le network
 :local networks [:toarray ""]
 :foreach addr in=[/ip address find] do={
     :local netAddr [/ip address get $addr network]
+    :local netMask [/ip address get $addr netmask]
     :if ([:len $netAddr] > 0) do={
-        :set networks ($networks, $netAddr)
+        :local cidr 24
+        :if ($netMask = "255.255.255.0") do={ :set cidr 24 }
+        :if ($netMask = "255.255.0.0") do={ :set cidr 16 }
+        :if ($netMask = "255.255.255.128") do={ :set cidr 25 }
+        :if ($netMask = "255.255.255.192") do={ :set cidr 26 }
+        :if ($netMask = "255.255.255.224") do={ :set cidr 27 }
+        :if ($netMask = "255.255.255.240") do={ :set cidr 28 }
+        :set networks ($networks, ($netAddr . "/" . $cidr))
     }
 }
 
-# Intestazione file scan
-:local scanResult "================================================================================\r\nIP-SCAN REPORT\r\n================================================================================\r\nDevice: $deviceName\r\nData: $dateRaw $timeRaw\r\nDurata scan per network: $ipScanDuration\r\n================================================================================\r\n\r\n"
+# Scansiona ogni network
+:foreach scanRange in=$networks do={
+    :log info "Scanning: $scanRange (duration: $ipScanDuration)"
+    :set records ($records . "\r\n--- Network: $scanRange ---\r\n")
+    :set records ($records . "IP Address\t\tMAC Address\t\tDNS\t\t\tNetBIOS/SNMP\r\n")
+    :set records ($records . "----------\t\t-----------\t\t---\t\t\t------------\r\n")
 
-# Esegui scan per ogni network unica
-:foreach net in=$networks do={
-    :log info "Scanning network: $net/24"
-    :set scanResult ($scanResult . "\r\n--- Network: $net/24 ---\r\n")
-    :set scanResult ($scanResult . "IP Address          MAC Address         DNS Name            SNMP/NetBIOS\r\n")
-    :set scanResult ($scanResult . "----------          -----------         --------            ------------\r\n")
+    :local networkHosts 0
 
     :do {
-        :local scanData [/tool ip-scan address-range="$net/24" duration=$ipScanDuration as-value]
-        :foreach host in=$scanData do={
-            :local ip ($host->"address")
-            :local mac ($host->"mac-address")
-            :local dns ($host->"dns")
-            :local snmp ($host->"snmp")
-            :local netbios ($host->"netbios")
+        :foreach scan in=[/tool ip-scan address=$scanRange duration=$ipScanDuration as-value] do={
+            :local ip ($scan->"address")
 
-            :if ([:len $ip] = 0) do={:set ip "N/A"}
-            :if ([:len $mac] = 0) do={:set mac "N/A"}
-            :if ([:len $dns] = 0) do={:set dns ""}
-            :if ([:len $snmp] = 0 && [:len $netbios] = 0) do={
-                :set snmp ""
-            } else={
-                :if ([:len $snmp] > 0 && [:len $netbios] > 0) do={
-                    :set snmp ($snmp . "/" . $netbios)
-                } else={
-                    :if ([:len $netbios] > 0) do={:set snmp $netbios}
-                }
+            # Controlla se IP gia visto
+            :local isDuplicate false
+            :foreach seen in=$seenIPs do={
+                :if ($seen = $ip) do={ :set isDuplicate true }
             }
 
-            :set scanResult ($scanResult . "$ip\t$mac\t$dns\t$snmp\r\n")
+            :if (!$isDuplicate) do={
+                # Aggiungi IP alla lista dei visti
+                :set seenIPs ($seenIPs, $ip)
+
+                :local mac ($scan->"mac-address")
+                :local dns ($scan->"dns")
+                :local snmp ($scan->"snmp")
+                :local netbios ($scan->"netbios")
+
+                # Valori default
+                :if ([:len $mac] = 0) do={ :set mac "-" }
+                :if ([:len $dns] = 0) do={ :set dns "-" }
+
+                # Combina SNMP e NetBIOS
+                :local extra ""
+                :if ([:len $netbios] > 0) do={ :set extra $netbios }
+                :if ([:len $snmp] > 0) do={
+                    :if ([:len $extra] > 0) do={
+                        :set extra ($extra . " / " . $snmp)
+                    } else={
+                        :set extra $snmp
+                    }
+                }
+                :if ([:len $extra] = 0) do={ :set extra "-" }
+
+                :local record ($ip . "\t\t" . $mac . "\t" . $dns . "\t\t" . $extra . "\r\n")
+                :set records ($records . $record)
+                :set hostsFound ($hostsFound + 1)
+                :set networkHosts ($networkHosts + 1)
+            }
         }
     } on-error={
-        :set scanResult ($scanResult . "Errore durante la scansione di questa network\r\n")
-        :log warning "Errore ip-scan per $net"
+        :set records ($records . "Errore scansione network\r\n")
+        :log warning "Errore ip-scan per $scanRange"
+    }
+
+    :set records ($records . "Hosts in questa network: $networkHosts\r\n")
+    :log info "Network $scanRange: $networkHosts hosts trovati"
+
+    # Pausa tra le network per non sovraccaricare
+    :delay 5s
+}
+
+# Cleanup array globale
+:set seenIPs
+
+:set records ($records . "\r\n================================================================================\r\nTOTALE HOSTS: $hostsFound\r\n================================================================================\r\n")
+
+# ============================================================================
+# SALVATAGGIO E UPLOAD
+# ============================================================================
+:global uploadOK false
+
+:if ($hostsFound > 0) do={
+    :log info "Trovati $hostsFound hosts unici, salvataggio..."
+
+    /file
+    :if ([:len [find name=$ipScanFile]] > 0) do={
+        remove [find name=$ipScanFile]
+        :delay 1s
+    }
+    add name=$ipScanFile contents=$records
+    :delay 2s
+
+    :log info "File salvato: $ipScanFile"
+
+    :log info "Upload $ipScanFile..."
+    :local urlIpScan ("sftp://" . $sftpUser . ":" . $sftpPassword . "@" . $sftpServer . ":" . $sftpPort . "/" . $sftpPath . "/" . $ipScanFile)
+    :do {
+        /tool fetch upload=yes url=$urlIpScan src-path=$ipScanFile mode=sftp
+        :set uploadOK true
+        :log info "OK: $ipScanFile caricato"
+    } on-error={
+        :log error "ERRORE upload $ipScanFile"
+    }
+} else={
+    :log warning "Nessun host trovato"
+}
+
+:if ($uploadOK) do={
+    :log info "=== IP-SCAN COMPLETATO: $hostsFound hosts unici ==="
+} else={
+    :if ($hostsFound = 0) do={
+        :log warning "=== IP-SCAN: nessun host ==="
+    } else={
+        :log error "=== IP-SCAN: errore upload ==="
     }
 }
 
-:set scanResult ($scanResult . "\r\n================================================================================\r\nEND OF IP-SCAN REPORT\r\n================================================================================\r\n")
-
-# Salva file
-:log info "Salvataggio file: $ipScanFile"
-/file print file=($baseName . "_ipscan") where name="zzzzz_nothing_zzzzz"
-:delay 1s
-/file set [find name="$ipScanFile"] contents=$scanResult
-:log info "IP-Scan salvato: $ipScanFile"
-
-# ============================================================================
-# UPLOAD SFTP
-# ============================================================================
-:delay 2s
-:log info "Upload $ipScanFile..."
-:global uploadOK false
-
-:local urlIpScan ("sftp://" . $sftpUser . ":" . $sftpPassword . "@" . $sftpServer . ":" . $sftpPort . "/" . $sftpPath . "/" . $ipScanFile)
-:do {
-    /tool fetch upload=yes url=$urlIpScan src-path=$ipScanFile mode=sftp
-    :set uploadOK true
-    :log info "OK: $ipScanFile caricato"
-} on-error={
-    :log error "ERRORE upload $ipScanFile"
-}
-
-# Riepilogo
-:if ($uploadOK) do={
-    :log info "=== IP-SCAN COMPLETATO CON SUCCESSO ==="
-} else={
-    :log error "=== IP-SCAN COMPLETATO CON ERRORI ==="
-}
-
-# Cleanup variabili globali
+# Cleanup
 :set codCli
 :set nomeCli
 :set sftpServer
